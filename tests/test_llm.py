@@ -237,3 +237,22 @@ class ParseJsonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusalWordingTest(unittest.TestCase):
+    """A 4xx answer becomes a plain sentence, not the provider's raw JSON (seen live: Gemini answered 400 with no key)."""
+
+    def test_no_key_reads_plainly(self):
+        detail = json.dumps([{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.",
+                                        "status": "INVALID_ARGUMENT"}}])
+        text = llm._refusal(400, detail, had_key=False)
+        self.assertTrue(text.startswith("the LLM refused the request because no valid API key reached it"), text)
+        self.assertIn("API key not valid", text)
+        self.assertNotIn("{", text)
+
+    def test_other_error_keeps_the_message(self):
+        self.assertEqual(llm._refusal(404, json.dumps({"error": {"message": "model not found"}}), had_key=True),
+                         "the LLM answered HTTP 404: model not found")
+
+    def test_non_json_body(self):
+        self.assertEqual(llm._refusal(422, "bad   request", had_key=True), "the LLM answered HTTP 422: bad request")
