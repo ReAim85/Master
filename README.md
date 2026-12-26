@@ -14,7 +14,17 @@ Anything that depends on someone else's PR only warns: a teammate's PR never blo
 
 It runs as a [Chainguard Check](https://www.chainguard.dev/docs/chainguard/checks), uses only the Python standard library, and works with any OpenAI-compatible LLM. With no LLM configured, the git checks (2, 3 and 4) still run.
 
-**Status:** in development. Setup steps will be added here.
+## Quick start
+
+1. Copy `.chainguard/ci/crosscheck.yaml`, `.chainguard/ci/crosscheck.md` and `tools/crosscheck/` into your repository.
+2. Edit the `vars` block in `crosscheck.yaml`: LLM URL and model, ticket source, ticket pattern.
+3. Optional: add the LLM key and Jira token as stored secrets (`.chainguard/ci/identities.yaml`).
+4. Open a pull request. Done.
+
+With nothing configured, the git checks still run and the LLM parts say "skipped: no LLM configured".
+Full steps, options and running it locally: [docs/setup.md](docs/setup.md).
+
+The regression check works best when commits use prefixes (`fix:`, `feat:`, `patch:`) or carry a ticket key.
 
 ## License
 

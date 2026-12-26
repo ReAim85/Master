@@ -1,0 +1,81 @@
+# Stored secrets and identities for Master. Step by step: docs/setup.md.
+#
+# You only need this file if you want the LLM (and optionally Jira) inside Chainguard Checks.
+# Every value below is an example: replace each one with your own before you merge.
+# Checks reads this file from the default branch, so merge it first, then uncomment
+# "identity: crosscheck-llm" in crosscheck.yaml in a later pull request.
+#
+# How a stored secret works: your key stays in your own secret manager. Checks adds it as an
+# "Authorization: Bearer <key>" header to HTTPS requests for one exact host and path, outside the
+# check's VM. The script never sees the key. This file uses Google Secret Manager (gsm);
+# AWS Secrets Manager (asm) and Azure Key Vault (akv) work too, see docs/setup.md.
+version: 1
+
+secrets:
+  # Gemini API key from Google AI Studio.
+  gemini-api-key:
+    gsm:
+      provider: projects/123456789012/locations/global/workloadIdentityPools/checks/providers/checks
+      audience: https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/checks/providers/checks
+      secret: projects/example-project/secrets/gemini-api-key/versions/latest
+    inject:
+      http:
+        host: generativelanguage.googleapis.com
+        path: /v1beta/openai/chat/completions
+
+  # Optional: Jira service account API token (TICKET_SOURCE: jira). Replace YOUR-CLOUD-ID.
+  # jira-token:
+  #   gsm:
+  #     provider: projects/123456789012/locations/global/workloadIdentityPools/checks/providers/checks
+  #     audience: https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/checks/providers/checks
+  #     secret: projects/example-project/secrets/jira-token/versions/latest
+  #   inject:
+  #     http:
+  #       host: api.atlassian.com
+  #       path: /ex/jira/YOUR-CLOUD-ID/rest/api/3/search/jql
+
+# Who gets the key without an approval. Without a trust section, any open pull request,
+# including one from a fork, could send requests to Gemini with your key.
+# Here: pull requests you open get it; anyone else's wait until someone with write access approves.
+# Replace the login and its numeric ID (gh api /users/YOUR-LOGIN --jq .id).
+trust:
+  groups:
+    owner:
+      github:
+        user: {octocat: 583231}
+  subrings:
+    owner:
+      authors: [owner]
+  github_token: 1.owner
+
+identities:
+  crosscheck-llm:
+    description: Call the LLM (and Jira) for the ticket and regression checks.
+    checks:
+      - crosscheck.checks.ticket
+      - crosscheck.checks.regression
+    audiences:
+      - https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/checks/providers/checks
+    secrets: [gemini-api-key]          # add jira-token here when you use Jira
+    ring: 1.owner
+    allow:
+      - run: presubmit
+        target_ref: refs/heads/main    # your default branch
+
+  # Optional: GitHub identity for the comment check, through Octo STS.
+  # Caveat: a check with a GitHub identity always waits until someone other than the PR's
+  # author (with write access) approves the latest commit, and again after every push.
+  # Working alone, that means no comment unless a second account approves.
+  # Also add .github/chainguard/crosscheck-comment.sts.yaml (docs/setup.md).
+  # crosscheck-comment:
+  #   description: Post Master's findings as one pull request comment.
+  #   checks:
+  #     - crosscheck.checks.comment
+  #   github:
+  #     sts:
+  #       url: https://octo-sts.dev
+  #       policy: crosscheck-comment
+  #   ring: 1.owner
+  #   allow:
+  #     - run: presubmit
+  #       target_ref: refs/heads/main
