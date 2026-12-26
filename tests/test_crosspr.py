@@ -133,7 +133,9 @@ class CrossPrTest(unittest.TestCase):
 
     def test_no_pr_list(self):
         p = self.branch("p", self.base, {"src/other.py": "x = 2\n"})
-        self.assertEqual(self.run_check(p, [], available=False), [])
+        warnings = self.run_check(p, [], available=False)
+        self.assertEqual(len(warnings), 1, warnings)  # once, from the cross-PR check, with the reason
+        self.assertTrue(warnings[0].message.startswith("open PR list unavailable ("), warnings)
         self.assertEqual(self.out.getvalue().count("Open PR list unavailable"), 3)
 
     def test_no_other_prs(self):

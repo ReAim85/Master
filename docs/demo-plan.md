@@ -19,6 +19,24 @@ Every planted branch below is based on the tip `ff58dc3` (merge base with `maste
 Chainguard's own "merge conflict with the base branch" never triggers as long as `main` = `ff58dc3` when the PRs are opened.
 `demo/play-9-on-top` is on top of `demo/play-8-orchestrator`, which is itself on `ff58dc3`.
 
+## Live on GitHub (ReAim85/PlaythingAI)
+
+`main` = `c0a0902` ("feat: added master, ..."): the three base commits above plus Master's files (`.chainguard/ci/`
+and `tools/crosscheck/`). `identities.yaml` is not in PlaythingAI yet: it goes in once the Gemini key is in a secret
+manager (docs/setup.md), so until then the ticket and regression checks pass with "LLM refused" warnings.
+
+| PR | Branch | Ticket | Seen in a local run that mirrors Checks (no LLM) |
+|---|---|---|---|
+| [#1](https://github.com/ReAim85/PlaythingAI/pull/1) | `demo/play-5-partial` | PLAY-5 | ticket: needs the LLM (expected `partly_done`, fails). Best save: push `demo/play-5-complete` to this branch |
+| [#2](https://github.com/ReAim85/PlaythingAI/pull/2) | `demo/play-6-old-scorer` | PLAY-6 | regression: `This brings back the bug fixed in PLAY-3 (commit bdce480): it removes that fix.` on `server/utils/atsScorer.js:19` |
+| [#3](https://github.com/ReAim85/PlaythingAI/pull/3) | `demo/play-7-refactor` | PLAY-7 | regression: `This removes the feature added in PLAY-4 (commit ff58dc3).` on `server/controllers/resumeController.js:58` |
+| [#4](https://github.com/ReAim85/PlaythingAI/pull/4) | `demo/play-8-orchestrator` | PLAY-8 | cross-pr: conflicts with #6 |
+| [#5](https://github.com/ReAim85/PlaythingAI/pull/5) | `demo/play-9-on-top` | PLAY-9 | cross-pr: merge #4 first (built on top of it); 4 "removes code that #4 adds" findings; conflicts with #6 (also checked against real GitHub) |
+| [#6](https://github.com/ReAim85/PlaythingAI/pull/6) | `demo/play-10-same-function` | PLAY-10 | cross-pr: conflicts with #4 and #5 |
+
+`demo/play-5-complete` is local only, kept for the best-save push. Don't merge #4, #5 or #6 during the demo: they
+all touch `orchestrator.js`, so merging one puts the other two in conflict with base.
+
 ## Planted branches
 
 | Branch | SHA | Ticket | What it plants | Check that should fire | Expected message |

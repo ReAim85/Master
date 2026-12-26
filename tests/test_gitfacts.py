@@ -219,7 +219,8 @@ class TestOpenPrs(GitTestCase):
         self.gh.answers += [(403, {"Retry-After": "0"}, "no"), (403, {"Retry-After": "0"}, "no")]
         self.assertIsNone(gitfacts.open_prs(self.cfg(github_api_url=self.gh.url), self.reporter))
         self.assertEqual(len(self.gh.requests), 2)
-        self.assertTrue(self.warnings()[0].startswith("open PR list unavailable"))
+        self.assertEqual(self.warnings(), [])  # logged only; the cross-PR check warns
+        self.assertIn("403", gitfacts.PR_LIST_PROBLEM)
 
     def test_failure_returns_none(self):
         self.gh.answers.append((500, {}, "boom"))
@@ -227,14 +228,16 @@ class TestOpenPrs(GitTestCase):
         self.assertIsNone(gitfacts.open_prs(cfg, self.reporter))
         self.assertIsNone(gitfacts.open_prs(cfg, self.reporter))  # remembered: no second call
         self.assertEqual(len(self.gh.requests), 1)
-        self.assertIn("open PR list unavailable", self.warnings()[0])
+        self.assertEqual(self.warnings(), [])
+        self.assertTrue(gitfacts.PR_LIST_PROBLEM)
 
     def test_unreachable_and_bad_json(self):
         self.assertIsNone(gitfacts.open_prs(self.cfg(github_api_url="http://127.0.0.1:1"), self.reporter))
         gitfacts._PR_CACHE.clear()
         self.gh.answers.append((200, {}, "{not json"))
         self.assertIsNone(gitfacts.open_prs(self.cfg(github_api_url=self.gh.url), self.reporter))
-        self.assertEqual(len(self.warnings()), 2)
+        self.assertEqual(self.warnings(), [])  # logged only; the cross-PR check warns
+        self.assertTrue(gitfacts.PR_LIST_PROBLEM)
 
 
 class TestRepoSlugAndFetch(GitTestCase):
