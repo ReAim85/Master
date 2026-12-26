@@ -88,3 +88,29 @@ class MainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultFileTest(unittest.TestCase):
+    """GitHub drops annotations without a file, so a finding without one lands on the PR's first changed file."""
+
+    def test_fileless_annotation_gets_the_default_file(self):
+        import io
+        from report import Reporter
+        out = io.StringIO()
+        r = Reporter("cross-pr", out=out)
+        r.default_file = "server/app.js"
+        r.warning("Merge #4 first: this PR is built on top of it.")
+        r.warning("Conflicts with #6 in this file.", file="src/db.py", line=12)
+        r.finish()
+        text = out.getvalue()
+        self.assertIn("::warning file=server/app.js,line=1::Merge #4 first", text)
+        self.assertIn("::warning file=src/db.py,line=12::Conflicts with #6", text)
+
+    def test_no_default_file_leaves_it_alone(self):
+        import io
+        from report import Reporter
+        out = io.StringIO()
+        r = Reporter("ticket", out=out)
+        r.warning("PR title has no ticket key")
+        r.finish()
+        self.assertIn("::warning::PR title has no ticket key", out.getvalue())
