@@ -1,5 +1,30 @@
 # Setting up Master in your repository
 
+## The easy way: from your terminal
+
+This is the recommended way to start. You need git and Python 3.10 or newer.
+
+1. Get the code: `git clone https://github.com/ReAim85/Master ~/master`
+2. Put the `master` command on your PATH: `~/master/master install`
+3. Add your Gemini key: `master setup`. Paste it once. It stays on your computer, in
+   `~/.config/master/config.json`, readable only by you.
+4. Inside any repository: `master check 12` checks PR #12. `master check` checks your current branch,
+   before you open a PR.
+
+Your repository needs no copy of Master. Each check prints one line: **FAIL** is a real problem,
+**WARN** is a heads-up, **PASS** means nothing was found. The command exits with 1 when something failed.
+
+Good to know:
+
+- `master setup --show` tells you where the settings are and whether a key is saved. Run `master setup`
+  again to change the key.
+- A key in `GEMINI_API_KEY` or `LLM_API_KEY` is used instead of the saved one.
+- For a private repository, set `GITHUB_TOKEN` or log in with `gh`. Public repositories need nothing.
+- `--raw` prints the full output of each check. `--allow-gh` lets the AI run read-only `gh` commands.
+- Without a key, the git checks still run, and the AI parts say they're off.
+
+## Run it on every PR (Chainguard Checks)
+
 Master runs as a Chainguard Check. This page walks through adding it to a repository, step by step.
 Only steps 1 to 3 are needed. Everything after that is optional.
 

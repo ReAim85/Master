@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Master from your terminal.
+
+    master setup             save your Gemini API key (once)
+    master setup --show      where the settings are, and whether a key is saved
+    master install           put `master` on your PATH (~/.local/bin/master)
+    master check 12          check pull request #12 of this repository
+    master check             check your current branch before you open a PR
+
+    Options for check:
+      --allow-gh   let the AI run read-only gh commands on this repository
+      --raw        print the checks' raw output
+"""
+
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MAIN = os.path.join(HERE, "tools", "crosscheck", "main.py")
+sys.path.insert(0, os.path.dirname(MAIN))
+
+from tickets.github import parse_slug  # noqa: E402
+
+DEFAULT_MODEL = "gemini-3.6-flash"
+DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+CHECKS = (("cross-pr", "Cross-PR"), ("regression", "Regression"), ("ticket", "Ticket"))
+# A throwaway identity for the trial merge: nothing is committed to the user's branches or config.
+MERGE_IDENTITY = {"GIT_AUTHOR_NAME": "Master", "GIT_AUTHOR_EMAIL": "master@localhost",
+                  "GIT_COMMITTER_NAME": "Master", "GIT_COMMITTER_EMAIL": "master@localhost"}
+ANNOTATION = re.compile(r"^::(error|warning|notice)(?: ([^:]*))?::(.*)$")
+_UNESCAPE = {"%25": "%", "%0A": "\n", "%0D": "\r", "%3A": ":", "%2C": ","}
+
+
+class Stop(Exception):
+    """A plain message for the user, and the exit code."""
+
+    def __init__(self, message: str, code: int = 1):
+        super().__init__(message)
+        self.code = code
+
+
+# ---- settings ----
+
+def config_path() -> str:
+    return os.environ.get("MASTER_CONFIG") or os.path.expanduser("~/.config/master/config.json")
+
+
+def load_config() -> dict:
+    path = config_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise Stop(f"Your settings file {path} can't be read. Run `master setup` to write it again.")
+    return data if isinstance(data, dict) else {}
+
+
+def save_config(data: dict) -> None:
+    path = config_path()
+    folder = os.path.dirname(path)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, mode=0o700)
+        os.chmod(folder, 0o700)
+    tmp = path + ".tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    # Created as 0600 from the start, then moved over the old file: the key is never readable by others.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def cmd_setup(args: list[str]) -> int:
+    path = config_path()
+    if args == ["--show"]:
+        cfg = load_config()
+        print(f"Settings file: {path}" + ("" if os.path.exists(path) else " (not created yet)"))
+        print("Gemini key: " + ("saved" if cfg.get("llm_api_key") else "not set (run `master setup`)"))
+        print(f"Model: {cfg.get('llm_model') or DEFAULT_MODEL}")
+        return 0
+    if args:
+        raise Stop("Usage: master setup [--show]", 2)
+    try:
+        old = load_config()
+    except Stop:
+        old = {}
+    key = getpass.getpass("Gemini API key: ").strip()
+    if not key:
+        print("No key entered. Nothing was saved.")
+        return 1
+    current = old.get("llm_model") or DEFAULT_MODEL
+    model = input(f"Model [{current}] (press Enter to keep): ").strip() or current
+    save_config({"llm_api_key": key, "llm_model": model, "llm_base_url": DEFAULT_BASE_URL})
+    print("Saved. Run `master check <PR number>` inside a repo.")
+    return 0
+
+
+# ---- install ----
+
+def cmd_install(args: list[str]) -> int:
+    if args:
+        raise Stop("Usage: master install", 2)
+    target = os.path.realpath(__file__)
+    bindir = os.path.expanduser("~/.local/bin")
+    link = os.path.join(bindir, "master")
+    os.makedirs(bindir, exist_ok=True)
+    if os.path.lexists(link):
+        if os.path.realpath(link) != target:
+            raise Stop(f"{link} already exists and is not this Master. Move it away, then run `master install` again.")
+        print(f"Already installed: {link} -> {target}")
+    else:
+        os.symlink(target, link)
+        print(f"Installed: {link} -> {target}")
+    on_path = any(os.path.realpath(os.path.expanduser(p)) == os.path.realpath(bindir)
+                  for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+    if on_path:
+        print("Next: run `master setup`.")
+    else:
+        print("~/.local/bin is not on your PATH yet. Add this line to ~/.bashrc (or ~/.zshrc), then open a new terminal:")
+        print('    export PATH="$HOME/.local/bin:$PATH"')
+    return 0
+
+
+# ---- check: git and GitHub ----
+
+def git(args: list[str], cwd: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL)
+    if check and proc.returncode != 0:
+        raise Stop(f"git {args[0]} failed: {last_line(proc.stderr)}")
+    return proc
+
+
+def last_line(text: str) -> str:
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    return lines[-1] if lines else "no details"
+
+
+def repo_slug(origin_url: str) -> str:
+    """OWNER/REPO: $GITHUB_REPO, else parsed from a real remote URL (a local path says nothing)."""
+    if os.environ.get("GITHUB_REPO", "").strip():
+        return os.environ["GITHUB_REPO"].strip().strip("/")
+    if "://" not in origin_url and not re.match(r"^[\w.-]+@[\w.-]+:", origin_url):
+        return ""
+    return parse_slug(origin_url)
+
+
+def gh_token() -> str:
+    """gh's login token. Only asked for when GitHub refuses without a token (a private repo, a rate limit), so a
+    public repo never gets whichever gh account happens to be active."""
+    if not shutil.which("gh"):
+        return ""
+    try:
+        proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def pr_info(slug: str, number: int, token: str) -> tuple[dict | None, str]:
+    """(the PR from the GitHub API, "") or (None, why it failed)."""
+    if not slug:
+        return None, "the GitHub repository isn't known from origin"
+    api = (os.environ.get("GITHUB_API_URL", "").strip() or "https://api.github.com").rstrip("/")
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "master-cli"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = urllib.request.Request(f"{api}/repos/{slug}/pulls/{number}", headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        return data, ""
+    except urllib.error.HTTPError as e:
+        e.close()
+        return None, "not found" if e.code == 404 else f"GitHub answered {e.code}"
+    except (urllib.error.URLError, OSError):
+        return None, "no network"
+    except ValueError:
+        return None, "GitHub sent an answer Master can't read"
+
+
+def default_branch(root: str) -> str:
+    proc = git(["ls-remote", "--symref", "origin", "HEAD"], root, check=False)
+    m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", proc.stdout, re.M)
+    if m:
+        return m.group(1)
+    proc = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], root, check=False)
+    if proc.returncode == 0 and proc.stdout.strip().startswith("origin/"):
+        return proc.stdout.strip()[len("origin/"):]
+    for name in ("main", "master"):
+        if git(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}"], root, check=False).returncode == 0:
+            return name
+    return "main"
+
+
+def fetch(root: str, refspecs: list[str], number: int | None, base: str, slug: str) -> None:
+    proc = git(["fetch", "--quiet", "--no-tags", "origin", *refspecs], root, check=False)
+    if proc.returncode == 0:
+        return
+    err = proc.stderr.lower()
+    if "couldn't find remote ref" in err and number and f"refs/pull/{number}/" in err:
+        raise Stop(f"PR #{number} wasn't found in {slug or 'this repository'}. Check the number.")
+    if "couldn't find remote ref" in err:
+        raise Stop(f"The branch {base} wasn't found on origin.")
+    if any(s in err for s in ("could not resolve", "unable to access", "unreachable", "timed out",
+                              "could not read from remote", "connection refused")):
+        raise Stop("Can't reach the repository's origin. Check your internet connection (and that you have "
+                   "access to the repository), then try again.")
+    raise Stop(f"git fetch failed: {last_line(proc.stderr)}")
+
+
+# ---- check: reading main.py's output ----
+
+def unescape(text: str) -> str:
+    return re.sub(r"%(25|0A|0D|3A|2C)", lambda m: _UNESCAPE[m.group(0)], text)
+
+
+def parse_output(out: str) -> dict:
+    """Annotations (the block printed right before the summary) and the verdict line of the summary."""
+    lines = out.splitlines()
+    if "::sandbox-summary::" not in lines:
+        return {"ok": False, "verdict": "", "annotations": []}
+    start = len(lines) - 1 - lines[::-1].index("::sandbox-summary::")
+    verdict = ""
+    for line in lines[start + 1:]:
+        if line == "::end-sandbox-summary::":
+            break
+        if line.startswith("**"):
+            verdict = line.strip().strip("*").strip()
+            break
+    annotations = []
+    i = start - 1
+    while i >= 0 and ANNOTATION.match(lines[i]):  # only the contiguous block: earlier log text could look alike
+        level, props, message = ANNOTATION.match(lines[i]).groups()
+        fields = dict(p.split("=", 1) for p in (props or "").split(",") if "=" in p)
+        annotations.append({"level": level, "file": unescape(fields.get("file", "")),
+                            "line": fields.get("line", ""), "message": unescape(message)})
+        i -= 1
+    annotations.reverse()
+    return {"ok": True, "verdict": verdict, "annotations": annotations}
+
+
+def status_of(result: dict) -> str:
+    levels = {a["level"] for a in result["annotations"]}
+    return "FAIL" if "error" in levels else "WARN" if "warning" in levels else "PASS"
+
+
+def render(label: str, result: dict) -> str:
+    status = status_of(result)
+    out = [f"{status}  {label:<13}{result['verdict']}"]
+    shown = [a for a in result["annotations"] if a["level"] != "notice"]
+    if not shown:
+        shown = result["annotations"]
+    for a in shown:
+        where = a["file"] + (f":{a['line']}" if a["file"] and a["line"] else "")
+        text = f"{where}  {a['message']}" if where else a["message"]
+        out.append("      " + text.replace("\n", "\n        "))
+    return "\n".join(out)
+
+
+def total_line(results: list[dict]) -> str:
+    errors = sum(1 for r in results for a in r["annotations"] if a["level"] == "error")
+    warnings = sum(1 for r in results for a in r["annotations"] if a["level"] == "warning")
+    if not errors and not warnings:
+        return "All clear"
+    first = f"{errors} problem{'s' if errors != 1 else ''}" if errors else "No problems"
+    return first + (f", {warnings} warning{'s' if warnings != 1 else ''}" if warnings else "")
+
+
+# ---- check ----
+
+def check_env(worktree: str, base_sha: str, number: int | None, title: str, body: str, slug: str, token: str,
+              key: str, cfg: dict) -> dict:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("LLM_", "CHAINGUARD_", "PR_")) and k not in ("BASE_REVISION", "GEMINI_API_KEY")}
+    env.update(BASE_REVISION=base_sha, PR_TITLE=title, PR_BODY=body)
+    if number:
+        env["PR_NUMBER"] = str(number)
+    if slug:
+        env["GITHUB_REPO"] = slug
+    if token:
+        env["GITHUB_TOKEN"] = token
+    if key:
+        env.update(LLM_BASE_URL=cfg.get("llm_base_url") or DEFAULT_BASE_URL,
+                   LLM_MODEL=cfg.get("llm_model") or DEFAULT_MODEL, LLM_API_KEY=key)
+    if not env.get("TICKET_SOURCE", "").strip():
+        env["TICKET_SOURCE"] = "file" if os.path.isdir(os.path.join(worktree, "tickets")) else "none"
+    return env
+
+
+def cleanup(root: str, worktree: str, added: bool) -> None:
+    if added:
+        git(["worktree", "remove", "--force", worktree], root, check=False)
+    if os.path.isdir(worktree):
+        shutil.rmtree(worktree, ignore_errors=True)
+        git(["worktree", "prune"], root, check=False)
+    refs = git(["for-each-ref", "--format=%(refname)", "refs/master/"], root, check=False).stdout.split()
+    for ref in refs:
+        git(["update-ref", "-d", ref], root, check=False)
+
+
+def cmd_check(args: list[str]) -> int:
+    flags = {a for a in args if a.startswith("--")}
+    rest = [a for a in args if not a.startswith("--")]
+    if flags - {"--allow-gh", "--raw"} or len(rest) > 1:
+        raise Stop("Usage: master check [PR_NUMBER] [--allow-gh] [--raw]", 2)
+    number = None
+    if rest:
+        if not rest[0].lstrip("#").isdigit() or int(rest[0].lstrip("#")) == 0:
+            raise Stop(f"{rest[0]} isn't a PR number. Example: `master check 12`.", 2)
+        number = int(rest[0].lstrip("#"))
+    raw = "--raw" in flags
+
+    if not shutil.which("git"):
+        raise Stop("Master needs git, but git isn't installed (or isn't on your PATH).")
+    proc = git(["rev-parse", "--show-toplevel"], os.getcwd(), check=False)
+    if proc.returncode != 0:
+        raise Stop("This folder isn't inside a git repository. Go to your project's folder and try again.")
+    root = proc.stdout.strip()
+    proc = git(["remote", "get-url", "origin"], root, check=False)
+    origin = proc.stdout.strip() if proc.returncode == 0 else ""
+    slug = repo_slug(origin) if origin else ""
+    cfg = load_config()
+    key = (os.environ.get("LLM_API_KEY", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+           or str(cfg.get("llm_api_key") or ""))
+    token = os.environ.get("GITHUB_TOKEN", "").strip() if slug else ""
+    notes = []
+
+    if number:
+        if not origin:
+            raise Stop(f"This repository has no 'origin' remote, so Master can't get PR #{number}. "
+                       "Run `master check` with no number to check your current branch.")
+        pr, why = pr_info(slug, number, token)
+        if not pr and not token and why.startswith(("not found", "GitHub answered 40")):
+            borrowed = gh_token()
+            if borrowed:
+                pr, why = pr_info(slug, number, borrowed)
+                token = borrowed if pr else ""
+        if pr:
+            base = (pr.get("base") or {}).get("ref") or default_branch(root)
+            title, body = pr.get("title") or "", pr.get("body") or ""
+        else:
+            base, title, body = default_branch(root), "", ""
+        pr_ref = f"refs/master/pr-{number}"
+        fetch(root, [f"+refs/heads/{base}:refs/master/base", f"+refs/pull/{number}/head:{pr_ref}"], number, base, slug)
+        if not pr:
+            hint = " For a private repository, set GITHUB_TOKEN or log in with gh." if why.startswith(
+                ("not found", "GitHub answered 40")) else ""
+            notes.append(f"Couldn't read PR #{number} from GitHub ({why}), so its title is unknown and the ticket "
+                         f"check needs the title. Comparing with {base}.{hint}")
+        header = f"Master · PR #{number}" + (f' "{title}"' if title else "") + (f" · {slug}" if slug else "")
+        what = f"PR #{number}"
+    else:
+        head = git(["rev-parse", "--verify", "--quiet", "HEAD"], root, check=False).stdout.strip()
+        if not head:
+            raise Stop("This repository has no commits yet. Commit your work, then run `master check`.")
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip()
+        branch = head[:12] if branch == "HEAD" else branch
+        if origin:
+            base = default_branch(root)
+            fetch(root, [f"+refs/heads/{base}:refs/master/base"], None, base, slug)
+        else:
+            base = next((b for b in ("main", "master")
+                         if git(["rev-parse", "--verify", "--quiet", f"refs/heads/{b}"], root, check=False).returncode == 0),
+                        "")
+            if not base:
+                raise Stop("No 'origin' remote and no local main or master branch to compare your branch with.")
+            git(["update-ref", "refs/master/base", f"refs/heads/{base}"], root)
+        pr_ref = head
+        title = os.environ.get("PR_TITLE", "").strip()
+        body = os.environ.get("PR_BODY", "")
+        if not title:
+            title = git(["log", "-1", "--format=%s", head], root).stdout.strip()
+            notes.append(f'Using your last commit message as the PR title: "{title}" (set PR_TITLE to change it).')
+        if git(["status", "--porcelain", "--untracked-files=no"], root, check=False).stdout.strip():
+            notes.append("Only committed changes are checked; you have uncommitted changes.")
+        header = f"Master · branch {branch} (not a PR yet)"
+        what = f"Your branch {branch}"
+    if not key:
+        notes.insert(0, "AI checks are off: run `master setup` to add your Gemini key.")
+
+    worktree = tempfile.mkdtemp(prefix="master-check-")
+    added = False
+    try:
+        if git(["merge-base", "--is-ancestor", pr_ref, "refs/master/base"], root, check=False).returncode == 0:
+            print(f"{what} has no changes that aren't already in {base}. Nothing to check.")
+            return 0
+        # No hooks run and nothing is signed: this merge is a throwaway, deleted right after the checks.
+        git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", worktree,
+             "refs/master/base"], root)
+        added = True
+        merge = git(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "merge", "--no-ff",
+                     "--no-edit", "--quiet", pr_ref], worktree, env=dict(os.environ, **MERGE_IDENTITY), check=False)
+        if merge.returncode != 0:
+            files = git(["diff", "--name-only", "--diff-filter=U"], worktree, check=False).stdout.split()
+            if not files:
+                raise Stop(f"Git couldn't merge {what} into {base}: {last_line(merge.stderr + merge.stdout)}")
+            who = f"PR #{number}" if number else what
+            print(f"{who} conflicts with {base}: Git can't merge it, so there's nothing to check until the "
+                  "conflict is fixed.")
+            print("Conflicting files:")
+            for path in files:
+                print(f"  {path}")
+            return 1
+        base_sha = git(["rev-parse", "refs/master/base"], root).stdout.strip()
+        env = check_env(worktree, base_sha, number, title, body, slug, token, key, cfg)
+
+        if not raw:
+            print(header)
+            for note in notes:
+                print(note)
+            print()
+        results = []
+        for check, label in CHECKS:
+            progress = not raw and sys.stderr.isatty()
+            if progress:
+                print(f"  running {label}...", end="\r", file=sys.stderr, flush=True)
+            run = subprocess.run([sys.executable, MAIN, check, *(["--allow-gh"] if "--allow-gh" in flags else [])],
+                                 cwd=worktree, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 errors="replace")
+            if progress:
+                print(" " * 40, end="\r", file=sys.stderr, flush=True)
+            result = parse_output(run.stdout)
+            if not result["ok"]:
+                result = {"ok": False, "verdict": "Master couldn't run this check",
+                          "annotations": [{"level": "warning", "file": "", "line": "",
+                                           "message": last_line(run.stderr or run.stdout)}]}
+            results.append(result)
+            if raw:
+                sys.stdout.write(run.stdout)
+                sys.stderr.write(run.stderr)
+            else:
+                print(render(label, result))
+            sys.stdout.flush()
+        if not raw:
+            print()
+            print(total_line(results))
+        return 1 if any(status_of(r) == "FAIL" for r in results) else 0
+    finally:
+        cleanup(root, worktree, added)
+
+
+def main(argv: list[str]) -> int:
+    commands = {"setup": cmd_setup, "install": cmd_install, "check": cmd_check}
+    if not argv or argv[0] not in commands:
+        print(__doc__.strip())
+        return 0 if argv[:1] in ([], ["help"], ["--help"], ["-h"]) else 2
+    try:
+        return commands[argv[0]](argv[1:])
+    except Stop as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

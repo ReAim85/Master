@@ -14,7 +14,40 @@ Anything that depends on someone else's PR only warns: a teammate's PR never blo
 
 It runs as a [Chainguard Check](https://www.chainguard.dev/docs/chainguard/checks), uses only the Python standard library, and works with any OpenAI-compatible LLM. With no LLM configured, the git checks (2, 3 and 4) still run.
 
-## Quick start
+## Use it from your terminal
+
+You need git and Python 3.10 or newer. Nothing else to install.
+
+1. Get the code:
+
+   ```sh
+   git clone https://github.com/ReAim85/Master ~/master
+   ```
+
+2. Put the `master` command on your PATH:
+
+   ```sh
+   ~/master/master install
+   ```
+
+3. Add your Gemini key. Paste it once. It stays on your computer.
+
+   ```sh
+   master setup
+   ```
+
+4. Inside any repository:
+
+   ```sh
+   master check 12    # checks PR #12
+   master check       # checks your current branch, before you open a PR
+   ```
+
+You get one line per check. **FAIL** means a real problem: fix it before you merge. **WARN** is a heads-up,
+often about someone else's PR. It never blocks you. **PASS** means nothing was found. Under each line you see
+the file and line it is about.
+
+## Run it automatically on every PR (Chainguard Checks)
 
 1. Copy `.chainguard/ci/crosscheck.yaml`, `.chainguard/ci/crosscheck.md` and `tools/crosscheck/` into your repository.
 2. Edit the `vars` block in `crosscheck.yaml`: LLM URL and model, ticket source, ticket pattern.
