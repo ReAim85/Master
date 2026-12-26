@@ -1,0 +1,6 @@
+# Private build plan: kept local, not published.
+PLAN.md
+
+__pycache__/
+*.pyc
+.env
